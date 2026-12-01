@@ -23,6 +23,82 @@ fn page(style: &str, body: &str) -> String {
     format!("<!DOCTYPE html><html><head><style>{style}</style></head><body>{body}</body></html>")
 }
 
+const BARE_LIST: &str =
+    ".list { background: #f3f3f3; border: 1px solid #ccc; padding: 0; margin: 0; list-style: none; }";
+const LIST_STYLE: &str = ".list { background: #f3f3f3; border: 1px solid #ccc; padding: 0; margin: 0; list-style: none; }
+     .list > li { padding: 12px 16px; }";
+
+/// A list whose only child is a `<template>` renders nothing, so there is no
+/// text to reach an edge (#1693).
+#[test]
+fn a_template_only_list_is_not_flagged() {
+    let html = page(
+        LIST_STYLE,
+        "<ul class=\"list\"><template><li>Item name here</li></template></ul>",
+    );
+    assert_eq!(scan(&html), Vec::<String>::new());
+}
+
+/// Template text does not make a rendered, empty `<li>` count as a text child.
+#[test]
+fn template_text_beside_an_empty_item_is_not_flagged() {
+    let html = page(
+        BARE_LIST,
+        "<ul class=\"list\"><template><li>Item name here</li></template><li></li></ul>",
+    );
+    assert_eq!(scan(&html), Vec::<String>::new());
+}
+
+/// A wrapper that holds only a template is not a text-bearing child.
+#[test]
+fn a_template_inside_a_wrapper_is_not_flagged() {
+    let html = page(
+        LIST_STYLE,
+        "<ul class=\"list\"><div><template><li>Item name here</li></template></div></ul>",
+    );
+    assert_eq!(scan(&html), Vec::<String>::new());
+}
+
+/// A wrapper holding a template and one padded block is a single-child
+/// pass-through: the template is not a second child that could reach the edge.
+#[test]
+fn a_template_beside_a_padded_block_in_a_wrapper_is_not_flagged() {
+    let html = page(
+        ".card { background: #f3f3f3; padding: 0; }",
+        "<div class=\"card\"><div><template><p>Template text</p></template>\
+         <p style=\"padding: 16px\">Real text here</p></div></div>",
+    );
+    assert_eq!(scan(&html), Vec::<String>::new());
+}
+
+/// A label centred in a min-height flex row stays inset when a `<template>`
+/// beside it holds a `<br>` or a long label: neither is laid out.
+#[test]
+fn a_template_does_not_undo_a_centred_row() {
+    let style = ".row { display: flex; align-items: center; min-height: 44px; padding: 0 8px; border: 1px solid #ccc; font-size: 16px; }";
+    for extra in ["<br>", "<span>A much longer loop label that runs on and on</span>"] {
+        let html = page(
+            style,
+            &format!("<div class=\"row\"><span>Instagram</span><template>{extra}</template></div>"),
+        );
+        assert_eq!(scan(&html), Vec::<String>::new(), "{extra}");
+    }
+}
+
+/// A template beside a rendered, unpadded item cannot inset it: the item's own
+/// text still sits flush.
+#[test]
+fn a_template_beside_an_unpadded_item_still_flags() {
+    let html = page(
+        BARE_LIST,
+        "<ul class=\"list\"><template><li style=\"padding: 12px 16px\">Item name here</li></template><li>Static flush item</li></ul>",
+    );
+    assert_eq!(
+        scan(&html),
+        vec!["<ul> \"list\": children flush against border+bg on all sides (no inset)".to_string()]
+    );
+}
+
 /// `div.row > h3 > button.py-4`: the shape every component library emits for
 /// an accordion. The direct child carries nothing; the padding that holds the
 /// label off the rules is one step below it.
@@ -447,5 +523,74 @@ fn the_shell_fixture_reports_exactly_its_flag_column() {
             "flag-shell-shorthand-pull".to_string(),
             "flag-shell-transform".to_string(),
         ]
+    );
+}
+
+/// `cramped-padding-width-inset.html` (#1721): a container centred by auto
+/// inline margins whose width takes a fixed length off the band's keeps half
+/// that length on each side, so the band's text is not flush. A cap, a
+/// sliver, one auto margin or an inline-block leaves it on the edge.
+#[test]
+fn the_width_inset_fixture_reports_exactly_its_flag_column() {
+    let Some(path) = fixture("cramped-padding-width-inset.html") else {
+        eprintln!("fixture not found; skipping");
+        return;
+    };
+    let src = std::fs::read_to_string(&path).unwrap();
+    let mut flagged: Vec<String> = scan(&src)
+        .iter()
+        .map(|snippet| snippet.split('"').nth(1).unwrap_or_default().to_string())
+        .collect();
+    flagged.sort();
+    assert_eq!(
+        flagged,
+        vec![
+            "flag-width-capped".to_string(),
+            "flag-width-full-arm".to_string(),
+            "flag-width-inline-block".to_string(),
+            "flag-width-one-auto".to_string(),
+            "flag-width-sliver".to_string(),
+        ]
+    );
+}
+
+/// `margin-inline` reaches the physical sides (#1721), so a length there
+/// insets like `margin-left`/`margin-right` do. A width spelt the way a
+/// browser drops (`calc(100%-32px)`, a bare `100% - 32px`) leaves the box
+/// full width, and stays flush.
+#[test]
+fn logical_margins_and_invalid_widths() {
+    let band = |inner: &str| {
+        scan(&page(
+            &format!(".b {{ background: #1e293b; padding: 24px 0; }} .c {{ {inner} }}"),
+            "<section class=\"b\"><div class=\"c\"><p>Copy inside the band</p></div></section>",
+        ))
+    };
+    assert_eq!(band("margin-inline: 24px;"), Vec::<String>::new());
+    assert_eq!(band("width: calc(100% - 32px); margin-inline: auto;"), Vec::<String>::new());
+    let flush = vec!["<section> \"b\": children flush against bg on right/left (no inset)".to_string()];
+    assert_eq!(band("margin-inline: 24px 0;"), vec!["<section> \"b\": children flush against bg on right (no inset)".to_string()]);
+    assert_eq!(band("width: calc(100%-32px); margin-inline: auto;"), flush);
+    assert_eq!(band("width: 100% - 32px; margin-inline: auto;"), flush);
+    // A keyword arm invalidates the min(); a minimum width or a flex parent
+    // can stretch the box back to the edges.
+    assert_eq!(band("width: min(1160px, 100% - 32px, auto); margin-inline: auto;"), flush);
+    assert_eq!(band("width: calc(100% - 32px); min-width: 100%; margin-inline: auto;"), flush);
+    // An arm of a nested max() is not an arm of the min().
+    assert_eq!(band("width: min(900px, max(100%, 100% - 40px, 50%)); margin-inline: auto;"), flush);
+    let flex_band = scan(&page(
+        ".b { background: #1e293b; padding: 24px 0; display: flex; } .c { flex-grow: 1; width: calc(100% - 32px); margin-inline: auto; }",
+        "<section class=\"b\"><div class=\"c\"><p>Copy inside the band</p></div></section>",
+    ));
+    assert_eq!(flex_band, flush);
+    let column_band = scan(&page(
+        ".b { background: #1e293b; padding: 24px 0; display: flex; flex-direction: column; } .c { width: calc(100% - 32px); margin-inline: auto; }",
+        "<section class=\"b\"><div class=\"c\"><p>Copy inside the band</p></div></section>",
+    ));
+    assert_eq!(column_band, Vec::<String>::new());
+    assert_eq!(band("width: calc(100% - 32px); min-width: 0%; margin-inline: auto;"), Vec::<String>::new());
+    assert_eq!(
+        band("--g: 32px; width: min(1160px, 100% - var(--g)); margin-inline: auto;"),
+        Vec::<String>::new()
     );
 }
