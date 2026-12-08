@@ -339,7 +339,9 @@ describe('Live via Loop: the extension’s end', () => {
     await w.say({ type: 'versions', drawId: draw.drawId, variants: [...variants, { id: 'big', n: 3, html: 'x'.repeat(70 * 1024) }] });
     assert.deepEqual(w.toPill.find(([, , m]) => m.versions)[2].versions.variants, [{ id: 'v1', n: 1, html: '<p>1</p>', css: '' }, { id: 'v2', n: 2, html: '<p>2</p>', css: '' }]);
     // Keep: acknowledged by the pill for the current draw, then one keep to the designer.
-    await w.fromPill({ ownerGen: 1, state: { selGen: 1, rev: 2, pick: { name: 'Hero' }, versions: [{ id: 'v1', n: 1 }, { id: 'v2', n: 2 }] } });
+    // A version some of whose styles didn't apply says how many (sanitize.js `scoped`), for Loop's line to say so.
+    await w.fromPill({ ownerGen: 1, state: { selGen: 1, rev: 2, pick: { name: 'Hero' }, versions: [{ id: 'v1', n: 1, dropped: 'all' }, { id: 'v2', n: 2, dropped: 2 }] } });
+    assert.deepEqual(w.lastState().versions, [{ id: 'v1', n: 1 }, { id: 'v2', n: 2, dropped: 2 }]);
     await w.say({ type: 'cmd', cmdId: 'k1', ownerGen: 1, docId: 'doc-7', selGen: 1, rev: w.lastState().rev, kind: 'keep', variantId: 'v2' });
     const keeps = w.toLoop.filter((m) => m.type === 'keep');
     assert.equal(keeps.length, 1);
@@ -596,11 +598,12 @@ describe('Live via Loop: the worker and the pill together', () => {
     assert.equal(draw.steer, null);
     assert.ok(draw.element.html.includes('<h1>Plans</h1>') && !draw.element.html.includes('hunter2') && !draw.element.html.includes('ref=abc'), draw.element.html);
     assert.equal(w.lastState().drawing?.drawId, draw.drawId, 'Loop hears the draw');
-    await w.say({ type: 'versions', drawId: draw.drawId, variants: [{ id: 'v1', n: 1, html: '<section class="hero"><h1>One</h1><script>window.ran=1</script></section>', css: '' }, { id: 'v2', n: 2, html: '<section class="hero"><h1>Two</h1></section>', css: '' }] });
+    await w.say({ type: 'versions', drawId: draw.drawId, variants: [{ id: 'v1', n: 1, html: '<section class="hero"><h1>One</h1><script>window.ran=1</script></section>', css: '' }, { id: 'v2', n: 2, html: '<section class="hero"><h1>Two</h1></section>', css: 'body { display: none } .hero h1 { color: teal }' }] });
     await tick(50);
     assert.equal(await shown(), 'One');
     assert.equal(await page.evaluate(() => window.ran), undefined, 'rendered through the sanitizer');
-    assert.deepEqual(w.lastState().versions, [{ id: 'v1', n: 1 }, { id: 'v2', n: 2 }]);
+    // Each version's dropped count comes with the list, before it's ever shown (v2's `body` rule can't be rooted).
+    assert.deepEqual(w.lastState().versions, [{ id: 'v1', n: 1 }, { id: 'v2', n: 2, dropped: 1 }]);
     assert.equal(w.lastState().drawing, undefined, 'the draw is done: Loop leaves working');
     const cmd = (kind, over = {}) => w.say({ type: 'cmd', cmdId: `c-${Math.random()}`, ownerGen: 1, docId: 'doc-7', selGen: w.lastState().selGen, rev: w.lastState().rev, kind, ...over });
     await cmd('version', { variantId: 'v2' });
@@ -689,21 +692,79 @@ describe('Live via Loop: the worker and the pill together', () => {
     await tick(700);
   });
 
-  it('draws with Instant when Loop’s line says so, and sends its kept version for the designer to write', async () => {
-    // Instant's engine: answers a snap with nothing, and a draw with two versions.
+  it('offers a pick’s removal on Delete, never from a field, and sends it only on Loop’s confirm (REN-3145)', async () => {
+    await w.say({ type: 'own', ownerGen: 9, rev: w.lastState().rev });
+    await tick(50);
+    const cmd = (kind, over = {}) => w.say({ type: 'cmd', cmdId: `c-${Math.random()}`, ownerGen: 9, docId: 'doc-7', selGen: w.lastState().selGen, rev: w.lastState().rev, kind, ...over });
+    const keeps = () => w.toLoop.filter((m) => m.type === 'keep').length;
+    await cmd('mode', { mode: 'pick' });
+    await tick(50);
+    const box = await (await page.$('#hero')).boundingBox();
+    await page.mouse.move(box.x + 10, box.y + 10);
+    await page.mouse.click(box.x + 10, box.y + 10);
+    await tick(50);
+    const picked = w.lastState().selGen;
+    const before = keeps();
+    const now = () => [w.lastState().mode, w.lastState().pick?.name, w.lastState().selGen];
+    // Delete offers the removal: remove mode, the same pick, and nothing sent.
+    await page.keyboard.press('Delete');
+    await tick(50);
+    assert.deepEqual([...now(), keeps()], ['remove', 'Hero', picked, before]);
+    // Esc takes the offer back to the pick.
+    await page.keyboard.press('Escape');
+    await tick(50);
+    assert.deepEqual(now(), ['pick', 'Hero', picked]);
+    // A key typed in one of the page's fields is the field's.
+    await page.focus('#pw');
+    await page.keyboard.press('Backspace');
+    await tick(50);
+    assert.deepEqual(now(), ['pick', 'Hero', picked]);
+    await page.evaluate(() => document.activeElement.blur());
+    // So is one in a web component's own shadow root, open or closed.
+    await page.evaluate(() => {
+      for (const [tag, mode] of [['x-open-field', 'open'], ['x-sealed-field', 'closed']]) {
+        customElements.define(tag, class extends HTMLElement { constructor() { super(); this.attachShadow({ mode, delegatesFocus: true }).innerHTML = '<input>'; } });
+        document.body.append(document.createElement(tag));
+      }
+    });
+    for (const tag of ['x-open-field', 'x-sealed-field']) {
+      await page.evaluate((t) => document.querySelector(t).focus(), tag);
+      await page.keyboard.press('Backspace');
+      await tick(50);
+      assert.deepEqual(now(), ['pick', 'Hero', picked], tag);
+    }
+    await page.evaluate(() => { document.activeElement.blur(); document.querySelectorAll('x-open-field, x-sealed-field').forEach((el) => el.remove()); });
+    await page.keyboard.press('Backspace');
+    await tick(50);
+    assert.deepEqual(now(), ['remove', 'Hero', picked]);
+    // Loop's Remove key is the confirm: the removal goes to the designer, and once sent the page is back to picking.
+    await cmd('remove');
+    await tick(50);
+    const keep = w.toLoop.filter((m) => m.type === 'keep').at(-1);
+    assert.deepEqual([keeps(), keep.op], [before + 1, 'remove']);
+    await w.say({ type: 'keepAck', txId: keep.txId, outcome: 'sent' });
+    await tick(50);
+    assert.deepEqual([w.lastState().mode, w.lastState().pick, await page.evaluate(() => getComputedStyle(document.querySelector('#hero')).display)], ['pick', undefined, 'none']);
+    await page.evaluate(() => document.querySelector('#hero').style.removeProperty('display'));
+    w.clock.pass(LEASE_MS + 100);
+    await tick(700);
+  });
+
+  it('draws with Instant when Loop’s line says so, from words spoken while pointing, and sends its kept version for the designer to write', async () => {
+    // Instant's engine: answers a snap with nothing, and a draw with two versions, the second a while after the first.
     await page.evaluate(() => {
       window.__asks = [];
       ImpeccableLive.connect = () => {
         const heard = [];
         return { onMessage: { addListener: (f) => heard.push(f) }, onDisconnect: { addListener() {} }, disconnect() {},
           postMessage(m) {
-            const say = (x) => setTimeout(() => heard.forEach((f) => f(x)), 5);
+            const say = (x, ms = 5) => setTimeout(() => heard.forEach((f) => f(x)), ms);
             if (m.snap) say({ snap: null });
             if (m.draw) {
               window.__asks.push(m.draw.ask);
               say({ draw: m.draw.id, variant: { index: 0, html: '<section class="hero"><h1>Warm</h1></section>', css: '' } });
-              say({ draw: m.draw.id, variant: { index: 1, html: '<section class="hero"><h1>Warmer</h1></section>', css: '' } });
-              setTimeout(() => heard.forEach((f) => f({ draw: m.draw.id, done: true })), 20);
+              say({ draw: m.draw.id, variant: { index: 1, html: '<section class="hero"><h1>Warmer</h1></section>', css: '' } }, 400);
+              say({ draw: m.draw.id, done: true }, 420);
             }
           } };
       };
@@ -714,14 +775,26 @@ describe('Live via Loop: the worker and the pill together', () => {
     await cmd('mode', { mode: 'pick' });
     await cmd('engine', { engine: 'instant' });
     await tick(50);
-    assert.deepEqual([w.lastState().engine, w.lastState().capabilities.instant], ['instant', true]);
+    assert.deepEqual([w.lastState().engine, w.lastState().capabilities.instant, w.lastState().capabilities.voice], ['instant', true, true]);
     const draws = w.toLoop.filter((m) => m.type === 'draw').length;
+    // Point and speak (REN-2869): no click; Loop's line sends the words heard while the pointer is on the hero.
     const box = await (await page.$('#hero')).boundingBox();
     await page.mouse.move(box.x + 10, box.y + 10);
-    await page.mouse.click(box.x + 10, box.y + 10);
     await tick(50);
+    assert.equal(w.lastState().pick, undefined, 'pointing alone picks nothing');
+    // The page moves the hero out from under a still pointer (a scroll, a layout shift): words then take what is under
+    // the pointer as they arrive, here nothing pickable, never the element the pointer last moved over.
+    await page.evaluate(() => { document.getElementById('hero').style.marginTop = '400px'; });
+    await cmd('steer', { text: 'cooler' });
+    await tick(100);
+    assert.deepEqual([w.lastState().pick, await page.evaluate(() => window.__asks)], [undefined, []]);
+    await page.evaluate(() => { document.getElementById('hero').style.marginTop = ''; });
     await cmd('steer', { text: 'warmer' });
-    await tick(300);
+    await tick(200);
+    // The first version is Loop's as it lands, while its line still shows the rest coming (REN-2868).
+    assert.deepEqual([w.lastState().versions.length, w.lastState().drawing?.engine], [1, 'instant']);
+    await tick(400);
+    assert.equal(w.lastState().drawing, undefined, 'the last version is in: Loop leaves working');
     assert.equal(w.toLoop.filter((m) => m.type === 'draw').length, draws, 'nothing goes to the designer to draw');
     assert.deepEqual(await page.evaluate(() => window.__asks), ['warmer']);
     const versions = w.lastState().versions;

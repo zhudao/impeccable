@@ -232,7 +232,7 @@ export function serveLoop({ session, chosen, issuer, live, start, notice = () =>
       ...(drawing && drawing.docId === docId && !drawing.done ? { drawing: { drawId: drawing.drawId, engine: 'designer' } } : snap.working ? { drawing: { drawId: snap.working, engine: 'instant' } } : {}),
       // No note is `false`, never null: every Loop to date reads noteOn as a plain Bool, and a null fails its whole state.
       versions, ...(shownVariantId ? { shownVariantId } : {}), noteOn: note && note.docId === docId ? noteOf(note) : false, engine, designerConnected: true,
-      capabilities: { instant: true, voice: false, designer: true, notes: true },
+      capabilities: { instant: true, voice: true, designer: true, notes: true },
     });
   }
 
@@ -530,7 +530,7 @@ export function serveLoop({ session, chosen, issuer, live, start, notice = () =>
       ...(str(s.working, 80) ? { working: s.working } : {}),
       // The pill's screen, for a note's picture alone: never sent to Loop.
       viewport: rectOf({ x: 0, y: 0, ...s.viewport }),
-      versions: Array.isArray(s.versions) ? s.versions.slice(0, VARIANTS_MAX).map((v) => ({ id: String(v.id).slice(0, 64), n: Number(v.n) })) : [],
+      versions: Array.isArray(s.versions) ? s.versions.slice(0, VARIANTS_MAX).map((v) => ({ id: String(v.id).slice(0, 64), n: Number(v.n), ...(Number.isInteger(v.dropped) && v.dropped > 0 ? { dropped: v.dropped } : {}) })) : [],
       shownVariantId: s.shownVariantId ? String(s.shownVariantId).slice(0, 64) : null,
     };
   }
