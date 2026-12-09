@@ -264,6 +264,8 @@ fn login_offers_loop_connect_only_when_loop_is_installed_and_an_agent_is_not_con
     let fake = Fake::start();
     let mut env = fake.env("cli-login-loop");
     let home = std::path::PathBuf::from(&env["HOME"]);
+    // Use the default ~/.impeccable home first (Fake::env sets IMPECCABLE_HOME = HOME).
+    env.insert("IMPECCABLE_HOME".into(), home.join(".impeccable").display().to_string());
     // A `claude` on PATH is all status needs to see the agent; it is never run.
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -274,6 +276,7 @@ fn login_offers_loop_connect_only_when_loop_is_installed_and_an_agent_is_not_con
     env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
     // This Mac's own Antigravity app stays out of it.
     env.insert("IMPECCABLE_ANTIGRAVITY_BIN".into(), home.join("no-antigravity").display().to_string());
+    env.insert("IMPECCABLE_CURSOR_BIN".into(), home.join("no-cursor").display().to_string());
 
     let (out, err) = login_output(&env, &home);
     assert!(!err.contains("Loop"), "no Loop, no offer: {err}");
@@ -289,6 +292,15 @@ fn login_offers_loop_connect_only_when_loop_is_installed_and_an_agent_is_not_con
     );
     assert_eq!(out, "");
     // Not a terminal: nothing was connected.
+    assert!(!home.join(".claude.json").exists());
+
+    // Own IMPECCABLE_HOME (a walk or rehearsal): neither offers nor connects Loop, and prints the own-home notice once.
+    env.insert("IMPECCABLE_HOME".into(), home.join(".impeccable-scratch").display().to_string());
+    let (out, err) = login_output(&env, &home);
+    assert_eq!(err.matches("This sign-in has its own Impeccable home").count(), 1, "{err}");
+    assert!(!err.contains("Loop is installed"), "own home must not offer Loop: {err}");
+    assert!(!err.contains("Connect Claude Code"), "own home must not offer Loop: {err}");
+    assert_eq!(out, "");
     assert!(!home.join(".claude.json").exists());
 }
 
@@ -1248,7 +1260,7 @@ fn session_start_reads_cached_team_lines_from_the_events_working_copy() {
     wire_user_claude_hook(&root);
     let account = impeccable_account::config::Account::from_env(&env).unwrap();
     impeccable_account::store::private_dir(&account.dir()).unwrap();
-    let key = impeccable_account::health::repo_key(&project.to_string_lossy(), &env).unwrap().0;
+    let key = impeccable_account::repo::repo_key(&project.to_string_lossy(), &env).unwrap().0;
     let entry = serde_json::json!({
         "issuer":account.issuer,"fetchedAt":impeccable_account::session::now(),
         "remote":{"rev":7,"team":["a11y","untrusted service text"],"me":["taste"],"teamSet":true}
@@ -1353,7 +1365,7 @@ fn help_lists_only_free_commands_and_pro_explains_itself_when_asked() {
         ("IMPECCABLE_NO_UPDATE_CHECK".to_string(), "1".to_string()),
     ]);
     let run = |args: &[&str]| String::from_utf8(impeccable(&env, args).output().unwrap().stdout).unwrap();
-    let pro = ["  login ", "  taste ", "  walkthrough ", "  loop ", "  world ", "  health ", "  journeys "];
+    let pro = ["  login ", "  taste ", "  walkthrough ", "  loop ", "  world ", "  journeys "];
     let account = impeccable_account::config::Account::from_env(&env).unwrap();
     impeccable_account::store::private_dir(&account.dir()).unwrap();
     // The cache 4.13.4 and earlier trust is not this CLI's: theirs saying open never opens it (Greptile on #1923).
@@ -1361,7 +1373,7 @@ fn help_lists_only_free_commands_and_pro_explains_itself_when_asked() {
     for open in [false, true] {
         std::fs::write(account.dir().join("sign-in-open"), format!("{} 99999999999\n", u8::from(open))).unwrap();
         let help = run(&["--help"]);
-        assert!(help.contains("  detect ") && help.contains("  foundations "), "{help}");
+        assert!(help.contains("  detect ") && !help.contains("  foundations "), "{help}");
         assert!(pro.iter().all(|row| !help.contains(row)), "{help}");
         assert_eq!(help.contains("  pro "), open, "{help}");
         assert_eq!(help.contains("Pro"), open, "{help}");
@@ -1658,7 +1670,7 @@ fn codex_session_start_prints_how_we_build_once_and_never_beside_its_block() {
     std::fs::write(codex.join("hooks.json"), hooks.to_string()).unwrap();
     let account = impeccable_account::config::Account::from_env(&env).unwrap();
     impeccable_account::store::private_dir(&account.dir()).unwrap();
-    let key = impeccable_account::health::repo_key(&project.to_string_lossy(), &env).unwrap().0;
+    let key = impeccable_account::repo::repo_key(&project.to_string_lossy(), &env).unwrap().0;
     let entry = serde_json::json!({"issuer": account.issuer, "fetchedAt": impeccable_account::session::now(),
         "remote": {"rev": 7, "team": ["a11y"], "me": [], "teamSet": true}});
     impeccable_account::store::write_private(&account.dir().join(format!("agent-lines-{key}.json")), entry.to_string().as_bytes()).unwrap();

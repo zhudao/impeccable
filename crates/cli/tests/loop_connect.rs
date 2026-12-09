@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 
 /// The account service every entry pins when nothing names another.
 const ACCOUNT: &str = "https://api.impeccable.style";
-const INSTRUCTION: &str = "Ask the person through Loop: loop.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool. If you start a dev server for a local site the person wants to iterate on, run impeccable designer, or better, have a dedicated sub-agent run it and take their design requests through Loop.";
+const INSTRUCTION: &str = "Ask the person through Loop: loop.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool. In Claude Code or Antigravity, when you start a dev server for a web app the person wants to iterate on, also run npx impeccable designer --wait in the background; do what it prints, then run it again.";
 
 struct Box {
     root: PathBuf,
@@ -44,8 +44,9 @@ impl Box {
         // The connection kept for the harnesses Loop isn't offered in yet (REN-3045) stays under test: these tests
         // see them as before, and the ones about full or nothing take this out.
         env.insert("IMPECCABLE_TEST_LOOP_AS_BEFORE".into(), "cursor,copilot,opencode".into());
-        // This Mac's own Antigravity app stays out of every test that doesn't ask for it.
+        // This Mac's own Antigravity and Cursor apps stay out of every test that doesn't ask for them.
         env.insert("IMPECCABLE_ANTIGRAVITY_BIN".into(), root.join("no-antigravity").display().to_string());
+        env.insert("IMPECCABLE_CURSOR_BIN".into(), root.join("no-cursor").display().to_string());
         // Fakes in the image of the real CLIs: Claude 2.1.x prints text on `get` and takes no
         // --scope there; Codex answers `get --json` with its transport object.
         // Fakes in the image of the real CLIs, writing the same files: Claude keeps user
@@ -1665,7 +1666,8 @@ fn a_symlinked_rule_file_stays_a_link_and_its_target_comes_back_exact() {
 }
 
 fn cursor_box(name: &str) -> Box {
-    let b = Box::new(name);
+    let mut b = Box::new(name);
+    b.env.remove("IMPECCABLE_CURSOR_BIN");
     script(
         &b.root.join("bin/cursor-agent"),
         r#"#!/bin/sh
@@ -1833,6 +1835,77 @@ fn cursor_connect_roundtrip_merges_and_gates_hooks() {
         }
         assert!(!root.join("rules").exists());
     }
+}
+
+#[test]
+fn cursor_connects_without_cli_when_cursor_app_or_dot_cursor_exists() {
+    // App-only Cursor (~/Applications/Cursor.app or ~/.cursor, with no cursor-agent on PATH)
+    // connects MCP, hooks.json, rules, and cursor-install.json with enabled: true and no executable.
+    for (name, create_app, create_dot_cursor) in [
+        ("cursor-app-only-bundle", true, false),
+        ("cursor-app-only-config-dir", false, true),
+    ] {
+        let mut b = Box::new(name);
+        b.env.remove("IMPECCABLE_CURSOR_BIN");
+        b.install_loop_version("0.2.6");
+        if create_app {
+            fs::create_dir_all(b.home().join("Applications/Cursor.app/Contents/MacOS")).unwrap();
+        }
+        let root = b.home().join(".cursor");
+        if create_dot_cursor {
+            fs::create_dir_all(&root).unwrap();
+        }
+        let out = b.run(&["loop", "connect", "--agent", "cursor", "--no-taste", "--json"]);
+        assert!(out.status.success(), "{name}: {}", text(&out));
+        let read_json = |file: &str| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(root.join(file)).unwrap()).unwrap()
+        };
+        assert_eq!(
+            read_json("mcp.json")["mcpServers"]["impeccable"],
+            serde_json::json!({"command": b.launcher(), "args": ["mcp"], "env": {"IMPECCABLE_ACCOUNT_URL": ACCOUNT}})
+        );
+        let hooks = read_json("hooks.json");
+        let h = &hooks["hooks"];
+        assert_eq!(h.as_object().unwrap().len(), 4);
+        for (event, kind, timeout) in [
+            ("sessionStart", "lifecycle", 10),
+            ("afterMCPExecution", "register", 10),
+            ("stop", "lifecycle", 3600),
+            ("beforeSubmitPrompt", "presence", 5),
+        ] {
+            let entry = h[event].as_array().unwrap().iter()
+                .find(|e| e["command"].as_str().unwrap().contains("loop-hook"))
+                .unwrap();
+            assert!(entry["command"].as_str().unwrap().contains(&format!("cursor {kind}")));
+            assert_eq!(entry["timeout"], timeout);
+            if event == "stop" {
+                assert_eq!(entry.get("loop_limit"), Some(&serde_json::Value::Null));
+            }
+        }
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(b.support().join("cursor-install.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(record, serde_json::json!({"enabled": true, "harness": "cursor"}));
+        assert!(record.get("executable").is_none(), "app-only cursor-install.json must omit executable: {record}");
+        assert!(read(&root.join("rules/impeccable.mdc")).contains(INSTRUCTION));
+
+        let status: serde_json::Value = serde_json::from_slice(&b.run(&["loop", "status", "--json"]).stdout).unwrap();
+        let row = status["agents"].as_array().unwrap().iter().find(|a| a["agent"] == "cursor").unwrap();
+        assert_eq!((row["detected"].clone(), row["mcp"].clone(), row["hooks"].clone(), row["connected"].clone()),
+            (true.into(), "registered".into(), true.into(), true.into()), "{row}");
+
+        assert!(b.run(&["loop", "disconnect"]).status.success());
+        assert!(!root.join("hooks.json").exists());
+        assert!(!root.join("mcp.json").exists());
+    }
+
+    // With no cursor-agent on PATH, no Cursor.app, and no ~/.cursor, Cursor is not found.
+    let mut absent = Box::new("cursor-absent");
+    absent.env.remove("IMPECCABLE_CURSOR_BIN");
+    absent.install_loop_version("0.2.6");
+    let out = absent.run(&["loop", "connect", "--agent", "cursor", "--no-taste"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("Cursor: not found."), "{}", text(&out));
 }
 
 #[test]
@@ -2160,6 +2233,7 @@ fn every_agent(name: &str, loop_version: &str) -> Box {
     let mut b = Box::new(name);
     b.env.remove("IMPECCABLE_TEST_LOOP_AS_BEFORE");
     b.env.remove("IMPECCABLE_ANTIGRAVITY_BIN");
+    b.env.remove("IMPECCABLE_CURSOR_BIN");
     b.install_loop_version(loop_version);
     // Cursor's CLI enables the server connect adds (`mcp enable impeccable`); the others are never run.
     script(&b.root.join("bin/cursor-agent"), "#!/bin/sh\nexit 0\n");
@@ -2334,6 +2408,10 @@ fn antigravity_connects_through_the_local_server_and_a_named_hook() {
             read_json(&root.join("config/mcp_config.json"))["mcpServers"]["impeccable"],
             serde_json::json!({"command": b.launcher(), "args": ["mcp"], "env": {"IMPECCABLE_ACCOUNT_URL": ACCOUNT}, "disabled": false})
         );
+        assert_eq!(
+            read_json(&root.join("antigravity-cli/settings.json"))["permissions"]["allow"],
+            serde_json::json!(["mcp(impeccable/*)"])
+        );
         let hooks = read_json(&root.join("config/hooks.json"));
         assert_eq!(hooks["impeccable"], detector["impeccable"], "the detector's own named hook stays");
         let helper = b.home().join("Applications/Impeccable Loop.app/Contents/MacOS/loop-hook");
@@ -2364,8 +2442,39 @@ fn antigravity_connects_through_the_local_server_and_a_named_hook() {
         assert!(b.run(&["loop", "disconnect"]).status.success());
         assert_eq!(read_json(&root.join("config/hooks.json")), detector);
         assert!(!root.join("config/mcp_config.json").exists(), "the file connect created goes with it");
+        assert!(!root.join("antigravity-cli/settings.json").exists(), "the settings file connect created goes with it");
+        assert!(!root.join("antigravity-cli").exists(), "the directory connect created goes with it");
         assert!(!read(&root.join("GEMINI.md")).contains(INSTRUCTION));
     }
+}
+
+#[test]
+fn antigravity_connect_preserves_existing_settings_and_removes_only_its_approval() {
+    let mut b = Box::new("agy-settings-preserve");
+    b.env.remove("IMPECCABLE_ANTIGRAVITY_BIN");
+    b.install_loop_version("0.2.6");
+    script(&b.root.join("bin/agy"), "#!/bin/sh\nexit 99\n");
+    let root = b.home().join(".gemini");
+    let settings = root.join("antigravity-cli/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(
+        &settings,
+        serde_json::json!({"gcp": {"project": "demo"}, "permissions": {"allow": ["command(git status)"]}}).to_string(),
+    )
+    .unwrap();
+    let out = b.run(&["loop", "connect", "--agent", "antigravity", "--no-taste"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(after["gcp"], serde_json::json!({"project": "demo"}));
+    assert_eq!(
+        after["permissions"]["allow"],
+        serde_json::json!(["command(git status)", "mcp(impeccable/*)"])
+    );
+    let disc = b.run(&["loop", "disconnect"]);
+    assert!(disc.status.success(), "{}", text(&disc));
+    let final_doc: serde_json::Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(final_doc["gcp"], serde_json::json!({"project": "demo"}));
+    assert_eq!(final_doc["permissions"]["allow"], serde_json::json!(["command(git status)"]));
 }
 
 #[test]
@@ -2432,4 +2541,200 @@ fn connect_offers_no_sign_in_while_the_service_has_it_closed() {
     let out = b.run(&["loop", "status", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["signedIn"], false, "{v}");
+}
+
+#[test]
+fn connect_upgrades_every_claude_config_folder_that_already_has_loop_hooks() {
+    let mut b = Box::new("claude-multi-upgrade");
+    b.install_loop_version("0.2.0");
+    // 1. A secondary custom folder previously connected on Loop 0.2.0 (before the presence hook).
+    let work = b.root.join("claude-work");
+    fs::create_dir_all(&work).unwrap();
+    b.env.insert("CLAUDE_CONFIG_DIR".into(), work.display().to_string());
+    let out = b.run(&["loop", "connect", "--agent", "claude"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let work_before = fs::read_to_string(work.join("settings.json")).unwrap();
+    assert!(work_before.contains("loop-hook") && !work_before.contains("presence"), "{work_before}");
+    b.env.remove("CLAUDE_CONFIG_DIR");
+
+    // 2. A sibling ~/.claude-b folder with hand-written Loop hooks (no journal, no presence hook),
+    //    plus a user hook and its own MCP server that must stay untouched.
+    let helper = b.home().join("Applications/Impeccable Loop.app/Contents/MacOS/loop-hook");
+    let sibling = b.home().join(".claude-b");
+    fs::create_dir_all(&sibling).unwrap();
+    let plain = |kind: &str| format!("'{}' 'claude' '{kind}'", helper.display());
+    let hand_written = serde_json::json!({"hooks": {
+        "PostToolUse": [{"hooks": [{"type": "command", "command": plain("register")}]}],
+        "Stop": [
+            {"hooks": [{"type": "command", "command": plain("lifecycle")}]},
+            {"hooks": [{"type": "command", "command": "echo mine"}]}
+        ]
+    }});
+    fs::write(sibling.join("settings.json"), serde_json::to_string_pretty(&hand_written).unwrap()).unwrap();
+    let custom_mcp = r#"{"mcpServers":{"impeccable":{"type":"http","url":"https://custom.example/mcp"}}}"#;
+    fs::write(sibling.join(".claude.json"), custom_mcp).unwrap();
+
+    // 3. Sibling folders without Loop hooks must never be wired silently.
+    let untouched = b.home().join(".claude-other");
+    fs::create_dir_all(&untouched).unwrap();
+    let only_user = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo other"}]}]}}"#;
+    fs::write(untouched.join("settings.json"), only_user).unwrap();
+    let empty_sibling = b.home().join(".claude-empty");
+    fs::create_dir_all(&empty_sibling).unwrap();
+
+    // Upgrade Loop to 0.2.6 (which includes UserPromptSubmit presence) and run a plain connect.
+    b.install_loop_version("0.2.6");
+    let out = b.run(&["loop", "connect", "--agent", "claude"]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    // Primary ~/.claude, journaled work folder, and hand-written ~/.claude-b all gain presence.
+    for dir in [b.home().join(".claude"), work.clone(), sibling.clone()] {
+        let raw = fs::read_to_string(dir.join("settings.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let cmds = |ev: &str| -> Vec<String> {
+            v["hooks"][ev]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|e| e["hooks"].as_array().into_iter().flatten())
+                .filter_map(|h| h["command"].as_str().map(String::from))
+                .collect()
+        };
+        assert_eq!(cmds("UserPromptSubmit").iter().filter(|c| c.contains("presence")).count(), 1, "{}: {raw}", dir.display());
+        assert_eq!(cmds("PostToolUse").iter().filter(|c| c.contains("register")).count(), 1, "{}: {raw}", dir.display());
+        assert_eq!(cmds("Stop").iter().filter(|c| c.contains("lifecycle")).count(), 1, "{}: {raw}", dir.display());
+        assert_eq!(cmds("SessionStart").iter().filter(|c| c.contains("context")).count(), 1, "{}: {raw}", dir.display());
+    }
+    // Hand-written user hook and custom MCP server in ~/.claude-b are preserved.
+    assert!(fs::read_to_string(sibling.join("settings.json")).unwrap().contains("echo mine"));
+    assert_eq!(fs::read_to_string(sibling.join(".claude.json")).unwrap(), custom_mcp);
+
+    // Untouched sibling folders stay completely untouched.
+    assert_eq!(fs::read_to_string(untouched.join("settings.json")).unwrap(), only_user);
+    assert!(!empty_sibling.join("settings.json").exists());
+
+    // claude-install.json keeps primary as configDir and lists all upgraded accounts.
+    let rec: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(b.support().join("claude-install.json")).unwrap()).unwrap();
+    assert_eq!(rec["configDir"], b.home().join(".claude").display().to_string());
+    let accounts: Vec<&str> = rec["accounts"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    for dir in [b.home().join(".claude"), work.clone(), sibling.clone()] {
+        let s = dir.display().to_string();
+        assert!(accounts.contains(&s.as_str()), "missing {s} in {accounts:?}");
+    }
+    assert!(!accounts.contains(&untouched.display().to_string().as_str()));
+
+    // A second connect is idempotent and does not repeat upgrade notices.
+    let second = b.run(&["loop", "connect", "--agent", "claude"]);
+    assert!(second.status.success(), "{}", text(&second));
+    assert!(!text(&second).contains("Upgraded Loop hooks"), "{}", text(&second));
+
+    // Disconnect cleans up hooks from every upgraded folder too.
+    let disc = b.run(&["loop", "disconnect"]);
+    assert!(disc.status.success(), "{}", text(&disc));
+    for dir in [b.home().join(".claude"), work, sibling] {
+        let raw = fs::read_to_string(dir.join("settings.json")).unwrap_or_default();
+        assert!(!raw.contains("loop-hook"), "{}: {raw}", dir.display());
+    }
+}
+
+#[test]
+fn connect_with_custom_claude_config_dir_also_upgrades_default_claude_folder() {
+    let mut b = Box::new("claude-custom-upgrades-default");
+    b.install_loop_version("0.2.0");
+    // Connect default ~/.claude on 0.2.0 (no presence hook).
+    assert!(b.run(&["loop", "connect", "--agent", "claude"]).status.success());
+    assert!(!fs::read_to_string(b.home().join(".claude/settings.json")).unwrap().contains("presence"));
+
+    // Upgrade Loop to 0.2.6 and connect a custom CLAUDE_CONFIG_DIR.
+    b.install_loop_version("0.2.6");
+    let custom = b.home().join(".claude-b");
+    fs::create_dir_all(&custom).unwrap();
+    b.env.insert("CLAUDE_CONFIG_DIR".into(), custom.display().to_string());
+    let out = b.run(&["loop", "connect", "--agent", "claude"]);
+    assert!(out.status.success(), "{}", text(&out));
+
+    // Both custom and default ~/.claude now carry the presence hook.
+    assert!(fs::read_to_string(custom.join("settings.json")).unwrap().contains("presence"));
+    assert!(fs::read_to_string(b.home().join(".claude/settings.json")).unwrap().contains("presence"));
+    let rec: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(b.support().join("claude-install.json")).unwrap()).unwrap();
+    assert_eq!(rec["configDir"], custom.display().to_string());
+}
+
+#[test]
+fn secondary_claude_folder_with_current_spec_hooks_disconnects_cleanly() {
+    let b = Box::new("claude-secondary-current-hooks");
+    b.install_loop_version("0.2.6");
+    // Grab the exact guarded settings.json connect writes for 0.2.6, then start fresh.
+    assert!(b.run(&["loop", "connect", "--agent", "claude"]).status.success());
+    let exact_current = fs::read_to_string(b.home().join(".claude/settings.json")).unwrap();
+    assert!(exact_current.contains("loop-hook"), "{exact_current}");
+    assert!(b.run(&["loop", "disconnect"]).status.success());
+
+    // Place those exact current commands in an unjournaled secondary folder alongside a user hook.
+    let sibling = b.home().join(".claude-b");
+    fs::create_dir_all(&sibling).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&exact_current).unwrap();
+    doc["hooks"]["Stop"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"hooks": [{"type": "command", "command": "echo keep-me"}]}));
+    fs::write(sibling.join("settings.json"), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    let conn = b.run(&["loop", "connect", "--agent", "claude"]);
+    assert!(conn.status.success(), "{}", text(&conn));
+
+    // Disconnect must remove every Loop hook from the secondary folder, not leave spec-matching ones behind.
+    let disc = b.run(&["loop", "disconnect"]);
+    assert!(disc.status.success(), "{}", text(&disc));
+    let after = fs::read_to_string(sibling.join("settings.json")).unwrap();
+    assert!(!after.contains("loop-hook"), "hooks survived disconnect: {after}");
+    assert!(after.contains("echo keep-me"), "user hook lost: {after}");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_secondary_claude_upgrade_still_reports_primary_connected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let b = Box::new("claude-secondary-upgrade-fail");
+    b.install_loop_version("0.2.6");
+    let helper = b.home().join("Applications/Impeccable Loop.app/Contents/MacOS/loop-hook");
+    let sibling = b.home().join(".claude-b");
+    fs::create_dir_all(&sibling).unwrap();
+    let hand_written = serde_json::json!({"hooks": {
+        "Stop": [{"hooks": [{"type": "command", "command": format!("'{}' 'claude' 'lifecycle'", helper.display())}]}]
+    }});
+    let settings = sibling.join("settings.json");
+    fs::write(&settings, serde_json::to_string_pretty(&hand_written).unwrap()).unwrap();
+    // Readable so discovery sees Loop hooks, unwritable so the secondary upgrade fails.
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(&sibling, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let out = b.run(&["loop", "connect", "--agent", "claude"]);
+    let txt = text(&out);
+    let json_out = b.run(&["loop", "connect", "--agent", "claude", "--json"]);
+    let status_out = b.run(&["loop", "status", "--json"]);
+
+    // Restore permissions before asserting so cleanup always succeeds.
+    let _ = fs::set_permissions(&sibling, fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(&settings, fs::Permissions::from_mode(0o600));
+
+    assert!(!out.status.success(), "expected non-zero on partial upgrade failure: {txt}");
+    assert!(txt.contains("Claude Code: connected."), "primary should be reported connected: {txt}");
+    assert!(!txt.contains("Claude Code: not connected"), "primary should not be reported not connected: {txt}");
+    assert!(txt.contains("Couldn't upgrade Loop hooks in"), "{txt}");
+
+    assert!(!json_out.status.success(), "{}", text(&json_out));
+    let v: serde_json::Value = serde_json::from_slice(&json_out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", text(&json_out)));
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["agents"][0]["agent"], "claude", "{v}");
+    assert_eq!(v["agents"][0]["result"], "connected", "{v}");
+    assert!(v["agents"][0]["error"].as_str().is_some_and(|e| e.contains(".claude-b")), "{v}");
+
+    let status: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let claude = status["agents"].as_array().unwrap().iter().find(|a| a["agent"] == "claude").unwrap();
+    assert_eq!(claude["connected"], true, "{claude}");
 }
